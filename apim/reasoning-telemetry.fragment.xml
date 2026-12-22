@@ -12,9 +12,10 @@
   Works with the Responses API (output_tokens_details) and Chat Completions (completion_tokens_details).
   Streaming responses are not parsed: use llm-emit-token-metric for their token counts.
   Delivery: send-one-way-request (fire-and-forget) to the Event Hubs REST API with the gateway's
-  managed identity ("Azure Event Hubs Data Sender"). API Management is a trusted service for
-  send-request, so the namespace can keep public network access disabled; the log-to-eventhub
-  logger is not covered by that exception. Named values: eventhub-namespace, capture-reasoning.
+  managed identity ("Azure Event Hubs Data Sender"). Namespace network: selected networks, default Deny,
+  the gateway's IP allowed, trusted services on (with public access Disabled the requests are
+  rejected; the log-to-eventhub logger did not deliver to a private namespace).
+  Named values: eventhub-namespace, capture-reasoning.
 -->
 <fragment>
   <choose>
