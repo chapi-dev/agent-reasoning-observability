@@ -38,7 +38,7 @@ flowchart LR
 ## Start here
 
 1. **[What you need to see reasoning: policies and settings](docs/01-what-you-need.md)**. The seven layers (model request, AI gateway, agent, collector, Eventhouse policies, gold, readers), each with its exact settings.
-2. **[Route every model call through the AI gateway (APIM)](docs/06-ai-gateway-apim.md)**: the policy fragment, how agents call it, private delivery to Fabric, the join with agent traces.
+2. **[Route every model call through the AI gateway (APIM)](docs/06-ai-gateway-apim.md)**: the policy fragment, how agents call it, private delivery to Fabric, the join with agent traces. The policy itself, line by line: **[7 · The APIM policy explained](docs/07-apim-policy-explained.md)**.
 3. [Capture reasoning in your agent](docs/02-capture.md): Python sample for Azure OpenAI / OpenAI, Claude and Gemini.
 4. [Land it in a Fabric Eventhouse](docs/03-eventhouse.md): KQL scripts, security, collector.
 5. [Show it in a Fabric app](docs/04-fabric-app.md): gold tables, Lakehouse, an APIM-style policy editor per run.

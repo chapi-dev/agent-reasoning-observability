@@ -54,7 +54,7 @@ Start from a usual AI gateway policy ([`apim/ai-gateway-policy.xml`](../apim/ai-
 
 ### The fragment
 
-[`apim/reasoning-telemetry.fragment.xml`](../apim/reasoning-telemetry.fragment.xml) runs on every successful, non-streaming JSON response.
+[`apim/reasoning-telemetry.fragment.xml`](../apim/reasoning-telemetry.fragment.xml) (explained line by line in [7 · The APIM policy explained](07-apim-policy-explained.md)) runs on every successful, non-streaming JSON response.
 
 1. It parses the body once (`preserveContent: true`, so the client still gets it).
 2. It posts a **usage event** to hub `apim-llm`:
