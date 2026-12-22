@@ -1,0 +1,112 @@
+// =============================================================================================
+// 04 · AI gateway (Azure API Management): reasoning telemetry from the gateway
+// The policy fragment apim/reasoning-telemetry.fragment.xml posts two JSON events per model call:
+//   hub apim-llm       -> ApimLlmOTELLogs       -> GatewayLlmCalls      (tokens incl. reasoning)
+//   hub apim-reasoning -> ApimReasoningOTELLogs -> GenAIContentRestricted (summaries, opt-in)
+// collector/eventhub-reader.yaml lands both hubs here with Entra ID. Join to the agent: TraceId from
+// the W3C traceparent; ParentSpanId (= the agent's chat SpanId) from the x-agent-span-id header, because
+// API Management's own W3C correlation rewrites the traceparent parent id before any policy runs.
+// Run after 02-reasoning.kql (it replaces the update policy of GenAIContentRestricted with both sources).
+// =============================================================================================
+
+.create-merge table ApimLlmOTELLogs (Timestamp:datetime, ObservedTimestamp:datetime, TraceID:string, SpanID:string, SeverityText:string, SeverityNumber:int, Body:string, ResourceAttributes:dynamic, LogsAttributes:dynamic)
+.alter-merge table ApimLlmOTELLogs policy retention softdelete = 1d recoverability = disabled
+.alter table ApimLlmOTELLogs policy streamingingestion enable
+
+.create-merge table ApimReasoningOTELLogs (Timestamp:datetime, ObservedTimestamp:datetime, TraceID:string, SpanID:string, SeverityText:string, SeverityNumber:int, Body:string, ResourceAttributes:dynamic, LogsAttributes:dynamic)
+.alter-merge table ApimReasoningOTELLogs policy retention softdelete = 1d recoverability = disabled
+.alter table ApimReasoningOTELLogs policy streamingingestion enable
+
+.create-merge table GatewayLlmCalls (Timestamp:datetime, RequestId:string, TraceId:string, ParentSpanId:string, Gateway:string, Region:string, Agent:string, Subscription:string, Api:string, Operation:string, Model:string, Deployment:string, ReasoningEffort:string, Status:int, DurationMs:real, InputTokens:long, OutputTokens:long, ReasoningTokens:long, CachedTokens:long)
+.alter-merge table GatewayLlmCalls policy retention softdelete = 90d recoverability = disabled
+
+// The Event Hubs receiver may deliver the body as JSON text or base64. Without a traceparent the
+// call is keyed by the APIM request id.
+.create-or-alter function with (folder = "reasoning/ingest", docstring = "APIM usage events -> GatewayLlmCalls") ExpandGatewayLlmCalls() {
+    ApimLlmOTELLogs
+    | extend b = trim(@"\s", Body)
+    | extend p = parse_json(iif(b startswith "{", b, base64_decode_tostring(b)))
+    | extend tp = split(tostring(p.traceparent), "-"), RequestId = tostring(p.requestId)
+    | project Timestamp = coalesce(todatetime(p["time"]), Timestamp), RequestId,
+              TraceId = iff(array_length(tp) == 4, tostring(tp[1]), RequestId),
+              ParentSpanId = case(isnotempty(tostring(p.agentSpanId)), tostring(p.agentSpanId), array_length(tp) == 4, tostring(tp[2]), RequestId),
+              Gateway = tostring(p.gateway), Region = tostring(p.region), Agent = tostring(p.agent),
+              Subscription = tostring(p.subscription), Api = tostring(p.api), Operation = tostring(p.operation),
+              Model = tostring(p.model), Deployment = tostring(p.deployment), ReasoningEffort = tostring(p.reasoningEffort), Status = toint(p.status),
+              DurationMs = todouble(p.durationMs), InputTokens = tolong(p.inputTokens), OutputTokens = tolong(p.outputTokens),
+              ReasoningTokens = tolong(p.reasoningTokens), CachedTokens = tolong(p.cachedTokens)
+}
+
+.alter table GatewayLlmCalls policy update @'[{"IsEnabled": true, "Source": "ApimLlmOTELLogs", "Query": "ExpandGatewayLlmCalls()", "IsTransactional": false, "PropagateIngestionProperties": true}]'
+
+// Gateway summaries land in the same restricted table as agent summaries, keyed to the agent's chat span.
+.create-or-alter function with (folder = "reasoning/ingest", docstring = "APIM reasoning events -> GenAIContentRestricted") ExpandGatewayReasoning() {
+    ApimReasoningOTELLogs
+    | extend b = trim(@"\s", Body)
+    | extend p = parse_json(iif(b startswith "{", b, base64_decode_tostring(b)))
+    | extend tp = split(tostring(p.traceparent), "-"), RequestId = tostring(p.requestId)
+    | mv-expand part = p.parts
+    | where tostring(part.type) == "reasoning"
+    | project Timestamp = coalesce(todatetime(p["time"]), Timestamp),
+              TraceId = iff(array_length(tp) == 4, tostring(tp[1]), RequestId),
+              SpanId = case(isnotempty(tostring(p.agentSpanId)), tostring(p.agentSpanId), array_length(tp) == 4, tostring(tp[2]), RequestId),
+              Service = strcat("apim:", tostring(p.gateway)),
+              Agent = tostring(p.agent),
+              Kind = "reasoning",
+              Content = tostring(part.content)
+}
+
+.alter table GenAIContentRestricted policy update @'[{"IsEnabled": true, "Source": "OTELLogs", "Query": "ExpandReasoningContent()", "IsTransactional": false, "PropagateIngestionProperties": true}, {"IsEnabled": true, "Source": "ApimReasoningOTELLogs", "Query": "ExpandGatewayReasoning()", "IsTransactional": false, "PropagateIngestionProperties": true}]'
+
+// Price of the gateway's model (Global deployment, USD per 1M tokens); add yours.
+.set-or-append ModelPrices <| ModelPrices | where Model == "gpt-5.4-mini" | count | where Count == 0
+    | project Model = "gpt-5.4-mini", InputPerM = 0.75, CachedPerM = 0.075, OutputPerM = 4.5, ValidFrom = datetime(2026-03-17)
+
+// ---- Gold ------------------------------------------------------------------------------------
+.create-or-alter function with (folder = "reasoning/gold", docstring = "Reasoning through the AI gateway per gateway, agent and model") GatewayReasoning(start:datetime, finish:datetime) {
+    let Prices = ModelPrices | summarize arg_max(ValidFrom, *) by Model | project PriceKey = Model, InputPerM, CachedPerM, OutputPerM;
+    let Summaries = GenAIContentRestricted | where Timestamp between (start .. finish) and Service startswith "apim:" | distinct TraceId, SpanId | extend HasSummary = true;
+    GatewayLlmCalls
+    | where Timestamp between (start .. finish)
+    | extend PriceKey = replace_regex(Model, @"-\d{4}-\d{2}-\d{2}$", "")
+    | lookup kind=leftouter Prices on PriceKey
+    | lookup kind=leftouter Summaries on $left.TraceId == $right.TraceId, $left.ParentSpanId == $right.SpanId
+    | extend CallCost = (todouble(InputTokens - coalesce(CachedTokens, 0)) * coalesce(InputPerM, 0.0) + todouble(coalesce(CachedTokens, 0)) * coalesce(CachedPerM, 0.0) + todouble(OutputTokens) * coalesce(OutputPerM, 0.0)) / 1e6
+    | extend ReasoningCost = todouble(ReasoningTokens) * coalesce(OutputPerM, 0.0) / 1e6
+    | summarize Calls = count(), ReasoningCalls = countif(ReasoningTokens > 0), WithSummary = countif(HasSummary == true),
+                InputTokens = sum(InputTokens), OutputTokens = sum(OutputTokens), ReasoningTokens = sum(ReasoningTokens),
+                P95ReasoningTokens = percentile(ReasoningTokens, 95), AvgLatencyMs = avg(DurationMs),
+                CostUsd = sum(CallCost), ReasoningCostUsd = sum(ReasoningCost)
+        by Gateway, Agent, Model
+    | project Gateway, Agent, Model, Calls, ReasoningCalls, WithSummary, InputTokens, OutputTokens, ReasoningTokens,
+              P95ReasoningTokens = coalesce(tolong(P95ReasoningTokens), long(0)), AvgLatencyMs = round(AvgLatencyMs, 0),
+              ReasoningSharePct = round(100.0 * ReasoningTokens / max_of(OutputTokens, 1), 1),
+              CostUsd = round(CostUsd, 5), ReasoningCostUsd = round(ReasoningCostUsd, 5),
+              ReasoningCostSharePct = round(100.0 * ReasoningCostUsd / max_of(CostUsd, 0.000001), 1)
+}
+
+.create-or-alter function with (folder = "reasoning/gold", docstring = "Latest calls through the AI gateway with cost, summary and agent-trace join") GatewayCalls(start:datetime, finish:datetime, calls:int) {
+    let Prices = ModelPrices | summarize arg_max(ValidFrom, *) by Model | project PriceKey = Model, InputPerM, CachedPerM, OutputPerM;
+    let Summaries = GenAIContentRestricted | where Timestamp between (start .. finish) and Service startswith "apim:"
+        | summarize Content = strcat_array(make_list(Content), "\n\n") by TraceId, SpanId;
+    let Traced = AgentSpans | where StartTime between ((start - 1h) .. finish) | distinct TraceId | extend AgentTrace = true;
+    GatewayLlmCalls
+    | where Timestamp between (start .. finish)
+    | top calls by Timestamp desc
+    | extend PriceKey = replace_regex(Model, @"-\d{4}-\d{2}-\d{2}$", "")
+    | lookup kind=leftouter Prices on PriceKey
+    | lookup kind=leftouter Summaries on $left.TraceId == $right.TraceId, $left.ParentSpanId == $right.SpanId
+    | lookup kind=leftouter Traced on TraceId
+    | project Timestamp, RequestId, TraceId, ParentSpanId, Gateway, Agent, Subscription, Model, Deployment, ReasoningEffort, Operation,
+              DurationMs = round(DurationMs, 0), InputTokens, OutputTokens, ReasoningTokens, CachedTokens,
+              CostUsd = round((todouble(InputTokens - coalesce(CachedTokens, 0)) * coalesce(InputPerM, 0.0) + todouble(coalesce(CachedTokens, 0)) * coalesce(CachedPerM, 0.0) + todouble(OutputTokens) * coalesce(OutputPerM, 0.0)) / 1e6, 6),
+              ReasoningCostUsd = round(todouble(ReasoningTokens) * coalesce(OutputPerM, 0.0) / 1e6, 6),
+              HasAgentTrace = coalesce(AgentTrace, false), Content = coalesce(Content, "")
+}
+
+.set-or-append Gold_GatewayReasoning with (folder = "gold") <| GatewayReasoning(ago(24h), now()) | extend RefreshedAt = now()
+
+.set-or-append Gold_GatewayCalls with (folder = "gold") <| GatewayCalls(ago(24h), now(), 100) | extend RefreshedAt = now()
+
+.alter-merge table Gold_GatewayReasoning policy retention softdelete = 2d recoverability = disabled
+.alter-merge table Gold_GatewayCalls policy retention softdelete = 2d recoverability = disabled

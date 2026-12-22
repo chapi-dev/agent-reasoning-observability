@@ -1,0 +1,38 @@
+<!--
+  AI gateway policy (API scope) for LLM APIs, with reasoning telemetry.
+  Everything except the include-fragment line is a typical AI gateway baseline; the line sends
+  reasoning tokens and (opt-in) reasoning summaries to Fabric. Tested on API Management
+  (Developer tier) in front of Azure OpenAI with gpt-5.4-mini through the Responses API.
+-->
+<policies>
+  <inbound>
+    <base />
+    <!-- Keyless: the gateway's managed identity calls the model ("Cognitive Services OpenAI User"). -->
+    <authentication-managed-identity resource="https://cognitiveservices.azure.com" output-token-variable-name="msi-access-token" ignore-error="false" />
+    <set-header name="Authorization" exists-action="override">
+      <value>@("Bearer " + (string)context.Variables["msi-access-token"])</value>
+    </set-header>
+    <!-- Cost and capacity guard per APIM subscription (one subscription per agent). Reasoning tokens count as output. -->
+    <llm-token-limit counter-key="@(context.Subscription.Id)" tokens-per-minute="20000" estimate-prompt-tokens="false" tokens-consumed-header-name="x-tokens-consumed" remaining-tokens-header-name="x-tokens-remaining" />
+    <!-- Token metrics to Application Insights. Includes "Completion Reasoning Tokens"
+         (and output_tokens_details.reasoning_tokens on azure.ai_gateway.client.token.usage). -->
+    <llm-emit-token-metric namespace="ai-gateway">
+      <dimension name="Subscription ID" />
+      <dimension name="API ID" />
+      <dimension name="Agent" value="@(context.Request.Headers.GetValueOrDefault("x-agent-name", "unknown"))" />
+    </llm-emit-token-metric>
+    <!-- Load balancing / failover across model deployments. -->
+    <set-backend-service backend-id="openai-pool" />
+  </inbound>
+  <backend>
+    <base />
+  </backend>
+  <outbound>
+    <base />
+    <!-- Reasoning tokens and opt-in summaries to Fabric (policy fragment reasoning-telemetry). -->
+    <include-fragment fragment-id="reasoning-telemetry" />
+  </outbound>
+  <on-error>
+    <base />
+  </on-error>
+</policies>

@@ -15,6 +15,14 @@
     {
       "question": "What share of model cost is reasoning, per model?",
       "query": "Gold_Reasoning | where RefreshedAt == toscalar(Gold_Reasoning | summarize max(RefreshedAt)) | summarize ReasoningCostUsd = sum(ReasoningCostUsd), CostUsd = sum(CostUsd) by Model | extend ReasoningSharePct = round(100.0 * ReasoningCostUsd / CostUsd, 1) | where ReasoningCostUsd > 0 | order by ReasoningCostUsd desc"
+    },
+    {
+      "question": "How much reasoning goes through the AI gateway, per agent and model?",
+      "query": "Gold_GatewayReasoning | where RefreshedAt == toscalar(Gold_GatewayReasoning | summarize max(RefreshedAt)) | project Gateway, Agent, Model, Calls, ReasoningCalls, ReasoningTokens, ReasoningCostUsd, ReasoningCostSharePct, WithSummary, AvgLatencyMs | order by ReasoningCostUsd desc"
+    },
+    {
+      "question": "Which gateway calls spent the most reasoning tokens and what effort did they use?",
+      "query": "Gold_GatewayCalls | where RefreshedAt == toscalar(Gold_GatewayCalls | summarize max(RefreshedAt)) | top 10 by ReasoningTokens desc | project Timestamp, Agent, Model, ReasoningEffort, ReasoningTokens, ReasoningCostUsd, DurationMs, HasAgentTrace"
     }
   ]
 }

@@ -1,14 +1,16 @@
 # 1 · What you need to see reasoning (policies and settings)
 
-Reasoning only becomes visible when **six layers** agree. If one is missing you get either nothing, or content where it should not be. Each layer lists the exact setting, where it lives in this repo, and how to check it.
+Reasoning only becomes visible when **seven layers** agree. If one is missing you get either nothing, or content where it should not be. Each layer lists the exact setting, where it lives in this repo, and how to check it.
 
 ```mermaid
 flowchart LR
-  M["1 · Model request<br/>ask for a summary"] --> A["2 · Agent code<br/>OTel GenAI semconv"]
-  A -->|OTLP| C["3 · Collector<br/>privacy processors"]
-  C -->|Entra + streaming| E["4 · Eventhouse<br/>update + security policies"]
-  E --> G["5 · Gold tables<br/>snapshots → Lakehouse"]
-  G --> V["6 · Fabric app / Data Agent<br/>reveal + instructions"]
+  A["3 · Agent code<br/>OTel GenAI semconv"] -->|"1 · model request<br/>reasoning summary on"| GW["2 · AI gateway (APIM)<br/>one-line policy fragment"]
+  GW --> MODEL["Reasoning model"]
+  GW -->|Event Hubs · managed identity| E
+  A -->|OTLP| C["4 · Collector<br/>privacy processors"]
+  C -->|Entra + streaming| E["5 · Eventhouse<br/>update + security policies"]
+  E --> G["6 · Gold tables<br/>snapshots → Lakehouse"]
+  G --> V["7 · Fabric app / Data Agent<br/>reveal + instructions"]
 ```
 
 ## 1 · The model request: ask for a reasoning summary
@@ -23,7 +25,22 @@ Reasoning models do not return their reasoning unless you ask for it, and the to
 
 > **Only capture the summary.** Microsoft's Azure OpenAI documentation states that extracting raw reasoning through any method other than the reasoning summary parameter is not supported and may violate the Acceptable Use Policy. Treat summaries as model output, not as a faithful transcript of the model's internal process.
 
-## 2 · The agent: OpenTelemetry GenAI semantic conventions
+## 2 · The AI gateway: every model call goes through Azure API Management
+
+Agents call the gateway, never the model. Full guide: [6 · AI gateway](06-ai-gateway-apim.md).
+
+| Setting | Where | Effect on reasoning |
+|---|---|---|
+| `authentication-managed-identity` → model | API policy, inbound | No model keys in agents |
+| `llm-token-limit` per subscription (one subscription per agent) | inbound | Caps reasoning, which counts as output tokens |
+| `llm-emit-token-metric` | inbound | Application Insights metric *Completion Reasoning Tokens* per agent |
+| **`<include-fragment fragment-id="reasoning-telemetry" />`** | outbound | Posts every call's usage (input, output, **reasoning**, cached tokens, effort, model, agent, trace ids) to hub `apim-llm`. With `capture-reasoning = true` it also posts the reasoning summary to hub `apim-reasoning`. |
+| Named values `eventhub-namespace`, `capture-reasoning` | API Management | Destination and the opt-in switch |
+| **Azure Event Hubs Data Sender** for the gateway's managed identity | the two hubs | Keyless delivery with `send-one-way-request` |
+| Event Hubs firewall: **selected networks, Deny, the gateway IP only, trusted services on, private endpoint kept** | namespace | The trusted-service exception does not apply with public access *Disabled*, and the `log-to-eventhub` logger is not covered by it |
+| Agent headers `api-key`, `x-agent-name`, `traceparent`, `x-agent-span-id` | agent | Per-agent limits and metrics. The trace join to the agent's `chat` span: APIM rewrites the traceparent parent id, so the span id travels apart. |
+
+## 3 · The agent: OpenTelemetry GenAI semantic conventions
 
 Use the [OpenTelemetry GenAI semantic conventions](https://github.com/open-telemetry/semantic-conventions-genai) (status: *development*). Three signals:
 
@@ -40,7 +57,7 @@ Two rules make the rest work:
 
 Code: [`samples/python/reasoning_otel.py`](../samples/python/reasoning_otel.py), with mappers for the three providers. Details in [2 · Capture](02-capture.md).
 
-## 3 · The OpenTelemetry Collector: privacy processors
+## 4 · The OpenTelemetry Collector: privacy processors
 
 File: [`collector/otelcol-reasoning.yaml`](../collector/otelcol-reasoning.yaml) (tested with `otelcol-contrib` 0.167.0).
 
@@ -58,9 +75,9 @@ Verified end to end in this repo:
 - `enduser.id` is hashed on both;
 - `user.email` disappears.
 
-## 4 · Eventhouse (KQL database): ingestion and security policies
+## 5 · Eventhouse (KQL database): ingestion and security policies
 
-Files: [`kql/01-landing.kql`](../kql/01-landing.kql) and [`kql/02-reasoning.kql`](../kql/02-reasoning.kql).
+Files: [`kql/01-landing.kql`](../kql/01-landing.kql), [`kql/02-reasoning.kql`](../kql/02-reasoning.kql) and, for the gateway, [`kql/04-gateway.kql`](../kql/04-gateway.kql) (`GatewayLlmCalls` and a second update-policy source for `GenAIContentRestricted`).
 
 | Policy | Table | Why |
 |---|---|---|
@@ -75,7 +92,7 @@ Files: [`kql/01-landing.kql`](../kql/01-landing.kql) and [`kql/02-reasoning.kql`
 
 Use `.alter table … policy update` (full replace), **not** `.alter-merge`. `alter-merge` appends a new entry on every re-run, and each duplicate ingests every row once more (we learned this the hard way).
 
-## 5 · Gold tables: snapshots for readers that are not KQL
+## 6 · Gold tables: snapshots for readers that are not KQL
 
 File: [`kql/03-gold.kql`](../kql/03-gold.kql) and job [`gold/refresh_gold.py`](../gold/refresh_gold.py).
 
@@ -87,7 +104,7 @@ File: [`kql/03-gold.kql`](../kql/03-gold.kql) and job [`gold/refresh_gold.py`](.
 | Identity | Database Admin + **UnrestrictedViewer** (it reads `GenAIContentRestricted`) + Contributor on the Lakehouse workspace. |
 | Privacy | `Gold_ReasoningSteps.Content` carries summaries. In production write it to a Lakehouse protected by **OneLake security**, or drop the column for broad audiences. |
 
-## 6 · Where people see it
+## 7 · Where people see it
 
 | Surface | What is needed |
 |---|---|
@@ -95,14 +112,6 @@ File: [`kql/03-gold.kql`](../kql/03-gold.kql) and job [`gold/refresh_gold.py`](.
 | **Data Agent** | Add the three `Gold_Reasoning*` tables **with their columns**. Add instructions: latest snapshot only; reasoning tokens are output tokens; use `WastedReasoningCostUsd`, not the general wasted cost; quote at most one short summary; never bulk-dump them. Add few-shot queries. See [5 · Data Agent](05-data-agent.md). |
 | **Power BI / Fabric IQ** | The semantic model exposes cost and runs, **not** the summaries. |
 
-## Optional: what Azure API Management adds (and what it cannot)
+## Gateway and agent: why both
 
-APIM is **not required**. If your model calls already go through APIM, it adds a second, gateway-side view:
-
-| APIM feature | Gives you | Does not give you |
-|---|---|---|
-| [`llm-emit-token-metric`](https://learn.microsoft.com/azure/api-management/llm-emit-token-metric-policy) policy (inbound) | Token metrics to Application Insights with up to 5 custom dimensions. In preview it includes **reasoning/thinking** token categories. Works with OpenAI Chat/Responses, Anthropic Messages (v2 tiers) and Vertex AI. | Which agent decision caused the tokens |
-| [LLM logging](https://learn.microsoft.com/azure/api-management/api-management-howto-llm-logs) (diagnostic setting *Logs related to generative AI gateway* + *Log LLM messages*) | `ApiManagementGatewayLlmLog` in Log Analytics: token usage and optionally prompts and completions (32 KB chunks) | Reasoning separated from the answer; tool calls that run inside the agent |
-| `llm-token-limit` | Token quotas per consumer | — |
-
-A minimal snippet is in [`apim/llm-token-metric.xml`](../apim/llm-token-metric.xml). The agent-side OpenTelemetry signals above stay the source of truth for reasoning: the gateway only sees HTTP, while the agent knows why it called the model.
+The gateway sees **every** model call, including calls from agents nobody instrumented, and enforces limits on them. The agent knows **why** it called the model: the guardrail, the tool and MCP server, the delegation, the outcome. In the Fabric app the agent run is laid out like an API Management policy; the gateway's own view sits next to it. Both join on the W3C trace id. Details and the troubleshooting trace are in [6 · AI gateway](06-ai-gateway-apim.md).

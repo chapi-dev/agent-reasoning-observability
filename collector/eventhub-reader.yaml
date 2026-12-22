@@ -1,0 +1,68 @@
+# Entra-only reader: AI gateway hubs -> Fabric Eventhouse (no keys, no ingress).
+#   hub apim-llm       -> ApimLlmOTELLogs       -> GatewayLlmCalls        (kql/04-gateway.kql)
+#   hub apim-reasoning -> ApimReasoningOTELLogs -> GenAIContentRestricted (restricted)
+# Identity (managed identity): "Azure Event Hubs Data Receiver" on the namespace, Ingestor on the KQL database.
+# Use it when Event Hubs has local (SAS) auth disabled, or when Fabric Eventstream cannot reach a private namespace.
+# Env: AZURE_CLIENT_ID, EVENTHUB_NAMESPACE (<ns>.servicebus.windows.net), EVENTHOUSE_QUERY_URI, EVENTHOUSE_DATABASE
+extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+  azure_auth:
+    managed_identity:
+      client_id: ${env:AZURE_CLIENT_ID}
+
+receivers:
+  azure_event_hub/apim_llm:
+    event_hub:
+      name: apim-llm
+      namespace: ${env:EVENTHUB_NAMESPACE}
+    auth: azure_auth
+    group: fabric
+    format: raw
+  azure_event_hub/apim_reasoning:
+    event_hub:
+      name: apim-reasoning
+      namespace: ${env:EVENTHUB_NAMESPACE}
+    auth: azure_auth
+    group: fabric
+    format: raw
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_percentage: 80
+    spike_limit_percentage: 20
+
+exporters:
+  azure_data_explorer/apim_llm:
+    cluster_uri: ${env:EVENTHOUSE_QUERY_URI}
+    managed_identity_id: ${env:AZURE_CLIENT_ID}
+    db_name: ${env:EVENTHOUSE_DATABASE}
+    logs_table_name: ApimLlmOTELLogs
+    traces_table_name: OTELTraces
+    metrics_table_name: OTELMetrics
+    ingestion_type: managed
+    sending_queue: { enabled: true, queue_size: 2000 }
+    retry_on_failure: { enabled: true, max_elapsed_time: 300s }
+  azure_data_explorer/apim_reasoning:
+    cluster_uri: ${env:EVENTHOUSE_QUERY_URI}
+    managed_identity_id: ${env:AZURE_CLIENT_ID}
+    db_name: ${env:EVENTHOUSE_DATABASE}
+    logs_table_name: ApimReasoningOTELLogs
+    traces_table_name: OTELTraces
+    metrics_table_name: OTELMetrics
+    ingestion_type: managed
+    sending_queue: { enabled: true, queue_size: 2000 }
+    retry_on_failure: { enabled: true, max_elapsed_time: 300s }
+
+service:
+  extensions: [health_check, azure_auth]
+  pipelines:
+    logs/apim_llm:
+      receivers: [azure_event_hub/apim_llm]
+      processors: [memory_limiter]
+      exporters: [azure_data_explorer/apim_llm]
+    logs/apim_reasoning:
+      receivers: [azure_event_hub/apim_reasoning]
+      processors: [memory_limiter]
+      exporters: [azure_data_explorer/apim_reasoning]

@@ -2,7 +2,7 @@
 
 ## 1. Create the KQL database objects
 
-In a Fabric Eventhouse KQL database, run the three scripts in order. Use a KQL queryset and run each command block, or run them as one script with `.execute database script <| …`:
+In a Fabric Eventhouse KQL database, run the scripts in order. Use a KQL queryset and run each command block, or run them as one script with `.execute database script <| …`:
 
 1. [`kql/01-landing.kql`](../kql/01-landing.kql): raw OpenTelemetry tables (the exporter's schema), retention and streaming ingestion.
 2. [`kql/02-reasoning.kql`](../kql/02-reasoning.kql):
@@ -11,6 +11,8 @@ In a Fabric Eventhouse KQL database, run the three scripts in order. Use a KQL q
    - `GenAIContentRestricted` and its update policies;
    - prices.
 3. [`kql/03-gold.kql`](../kql/03-gold.kql): gold functions and the first snapshot.
+4. [`kql/04-gateway.kql`](../kql/04-gateway.kql): the AI gateway (APIM) side. Landing tables for the two hubs, `GatewayLlmCalls`, gateway summaries into `GenAIContentRestricted`, and gateway gold. Its hubs are landed by [`collector/eventhub-reader.yaml`](../collector/eventhub-reader.yaml) ([6 · AI gateway](06-ai-gateway-apim.md)).
+4. [`kql/04-gateway.kql`](../kql/04-gateway.kql): the AI gateway (APIM) side. Landing tables for the two hubs, `GatewayLlmCalls`, gateway summaries into `GenAIContentRestricted`, and gateway gold. Its hubs are landed by [`collector/eventhub-reader.yaml`](../collector/eventhub-reader.yaml) ([6 · AI gateway](06-ai-gateway-apim.md)).
 
 All three validate with the official Kusto language service (syntax, semantics, and update-policy output schema = target table schema). The functions were run against a live Eventhouse with real agent telemetry.
 

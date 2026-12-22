@@ -1,0 +1,97 @@
+<!--
+  Policy fragment "reasoning-telemetry" for an Azure API Management AI gateway.
+  Add ONE line to the outbound section of any LLM API policy:
+      <include-fragment fragment-id="reasoning-telemetry" />
+
+  For every successful, non-streaming model response it logs:
+    hub apim-llm        model, tokens (input / output / REASONING / cached), reasoning effort,
+                            latency, agent (x-agent-name header) and the W3C traceparent
+    hub apim-reasoning  ONLY when the named value capture-reasoning = true and the model returned
+                            reasoning summaries (Responses API with reasoning.summary): the summary
+                            text, to a separate Event Hub that lands in a restricted table
+  Works with the Responses API (output_tokens_details) and Chat Completions (completion_tokens_details).
+  Streaming responses are not parsed: use llm-emit-token-metric for their token counts.
+  Delivery: send-one-way-request (fire-and-forget) to the Event Hubs REST API with the gateway's
+  managed identity ("Azure Event Hubs Data Sender"). API Management is a trusted service for
+  send-request, so the namespace can keep public network access disabled; the log-to-eventhub
+  logger is not covered by that exception. Named values: eventhub-namespace, capture-reasoning.
+-->
+<fragment>
+  <choose>
+    <when condition="@(context.Response.StatusCode == 200 && context.Response.Headers.GetValueOrDefault("Content-Type", "").Contains("application/json"))">
+      <set-variable name="llm-response" value="@(context.Response.Body.As<JObject>(preserveContent: true))" />
+      <send-one-way-request mode="new">
+        <set-url>https://{{eventhub-namespace}}.servicebus.windows.net/apim-llm/messages</set-url>
+        <set-method>POST</set-method>
+        <set-header name="Content-Type" exists-action="override"><value>application/json</value></set-header>
+        <set-body>@{
+        var r = (JObject)context.Variables["llm-response"];
+        var u = r["usage"] as JObject ?? new JObject();
+        var outDetails = (u["output_tokens_details"] ?? u["completion_tokens_details"]) as JObject;
+        var inDetails = (u["input_tokens_details"] ?? u["prompt_tokens_details"]) as JObject;
+        var effort = r["reasoning"] is JObject ? (string)r["reasoning"]["effort"] : null;
+        return new JObject(
+          new JProperty("time", DateTime.UtcNow.ToString("o")),
+          new JProperty("gateway", context.Deployment.ServiceName),
+          new JProperty("region", context.Deployment.Region),
+          new JProperty("requestId", context.RequestId.ToString()),
+          new JProperty("traceparent", context.Request.Headers.GetValueOrDefault("traceparent", "")),
+          new JProperty("agent", context.Request.Headers.GetValueOrDefault("x-agent-name", "unknown")),
+          new JProperty("subscription", context.Subscription == null ? "" : context.Subscription.Name),
+          new JProperty("api", context.Api.Name),
+          new JProperty("operation", context.Request.Url.Path),
+          new JProperty("model", context.Response.Headers.GetValueOrDefault("x-ms-served-model", (string)r["model"] ?? "")),
+          new JProperty("deployment", (string)r["model"] ?? ""),
+          new JProperty("reasoningEffort", effort ?? ""),
+          new JProperty("status", context.Response.StatusCode),
+          new JProperty("durationMs", (int)context.Elapsed.TotalMilliseconds),
+          new JProperty("inputTokens", (int?)(u["input_tokens"] ?? u["prompt_tokens"]) ?? 0),
+          new JProperty("outputTokens", (int?)(u["output_tokens"] ?? u["completion_tokens"]) ?? 0),
+          new JProperty("reasoningTokens", outDetails == null ? 0 : ((int?)outDetails["reasoning_tokens"] ?? 0)),
+          new JProperty("cachedTokens", inDetails == null ? 0 : ((int?)inDetails["cached_tokens"] ?? 0))
+        ).ToString(Newtonsoft.Json.Formatting.None);
+      }</set-body>
+        <authentication-managed-identity resource="https://eventhubs.azure.net" />
+      </send-one-way-request>
+      <set-variable name="llm-reasoning-parts" value="@{
+        var r = (JObject)context.Variables["llm-response"];
+        var parts = new JArray();
+        var output = r["output"] as JArray;
+        if (output != null) {
+          foreach (var item in output) {
+            if ((string)item["type"] != "reasoning") { continue; }
+            var summary = item["summary"] as JArray;
+            if (summary == null) { continue; }
+            foreach (var s in summary) {
+              var text = (string)s["text"];
+              if (!string.IsNullOrEmpty(text)) { parts.Add(new JObject(new JProperty("type", "reasoning"), new JProperty("content", text))); }
+            }
+          }
+        }
+        return parts.ToString(Newtonsoft.Json.Formatting.None);
+      }" />
+      <choose>
+        <when condition="@("{{capture-reasoning}}" == "true" && (string)context.Variables["llm-reasoning-parts"] != "[]")">
+          <send-one-way-request mode="new">
+            <set-url>https://{{eventhub-namespace}}.servicebus.windows.net/apim-reasoning/messages</set-url>
+            <set-method>POST</set-method>
+            <set-header name="Content-Type" exists-action="override"><value>application/json</value></set-header>
+            <set-body>@{
+            var r = (JObject)context.Variables["llm-response"];
+            return new JObject(
+              new JProperty("time", DateTime.UtcNow.ToString("o")),
+              new JProperty("gateway", context.Deployment.ServiceName),
+              new JProperty("requestId", context.RequestId.ToString()),
+              new JProperty("traceparent", context.Request.Headers.GetValueOrDefault("traceparent", "")),
+              new JProperty("agent", context.Request.Headers.GetValueOrDefault("x-agent-name", "unknown")),
+              new JProperty("model", context.Response.Headers.GetValueOrDefault("x-ms-served-model", (string)r["model"] ?? "")),
+              new JProperty("parts", JArray.Parse((string)context.Variables["llm-reasoning-parts"]))
+            ).ToString(Newtonsoft.Json.Formatting.None);
+          }</set-body>
+            <authentication-managed-identity resource="https://eventhubs.azure.net" />
+          </send-one-way-request>
+        </when>
+      </choose>
+    </when>
+  </choose>
+</fragment>
