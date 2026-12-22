@@ -1,0 +1,97 @@
+// =============================================================================================
+// 02 · Reasoning: typed spans with reasoning tokens, restricted reasoning content, prices
+// Update policies expand the raw OpenTelemetry data at ingestion time (no scheduled jobs).
+// =============================================================================================
+
+// ---- Spans: one row per span, GenAI fields extracted, reasoning tokens included --------------
+.create-merge table AgentSpans (StartTime:datetime, EndTime:datetime, DurationMs:real, TraceId:string, SpanId:string, ParentId:string, Name:string, Kind:string, Ok:bool, Service:string, Operation:string, Agent:string, Provider:string, Model:string, ReasoningLevel:string, Tool:string, McpServer:string, InputTokens:long, OutputTokens:long, ReasoningTokens:long, ErrorType:string, Channel:string, UseCase:string, TaskOutcome:string, GuardrailStage:string, GuardrailAction:string, GuardrailRule:string)
+
+.create-or-alter function with (folder = "reasoning/ingest", docstring = "OTELTraces -> AgentSpans") ExpandAgentSpans() {
+    OTELTraces
+    | extend a = TraceAttributes, r = ResourceAttributes
+    | extend op = coalesce(tostring(a["gen_ai.operation.name"]), extract(@"^(invoke_agent|chat|execute_tool|tools/call)", 1, SpanName))
+    | project
+        StartTime, EndTime,
+        DurationMs = todouble(datetime_diff('microsecond', EndTime, StartTime)) / 1000.0,
+        TraceId = TraceID, SpanId = SpanID, ParentId = ParentID, Name = SpanName,
+        Kind = tolower(replace_string(SpanKind, "SPAN_KIND_", "")),
+        Ok = not(SpanStatus has "error"),
+        Service = tostring(r["service.name"]),
+        Operation = op,
+        Agent = coalesce(tostring(a["gen_ai.agent.name"]), iff(op == "invoke_agent", tostring(r["service.name"]), "")),
+        Provider = coalesce(tostring(a["gen_ai.provider.name"]), tostring(a["gen_ai.system"])),
+        Model = coalesce(tostring(a["gen_ai.response.model"]), tostring(a["gen_ai.request.model"])),
+        ReasoningLevel = tostring(a["gen_ai.request.reasoning.level"]),
+        Tool = tostring(a["gen_ai.tool.name"]),
+        McpServer = coalesce(tostring(a["agentobs.mcp.server"]), iff(isnotempty(tostring(a["mcp.method.name"])), tostring(a["server.address"]), "")),
+        InputTokens = iff(op == "chat", tolong(a["gen_ai.usage.input_tokens"]), long(null)),
+        OutputTokens = iff(op == "chat", tolong(a["gen_ai.usage.output_tokens"]), long(null)),
+        // Part of OutputTokens (semconv), billed at the output price.
+        ReasoningTokens = iff(op == "chat", tolong(a["gen_ai.usage.reasoning.output_tokens"]), long(null)),
+        ErrorType = tostring(a["error.type"]),
+        // Custom attributes (rename to your own namespace if you like).
+        Channel = tostring(a["agentobs.channel"]),
+        UseCase = tostring(a["agentobs.use_case"]),
+        TaskOutcome = tostring(a["agentobs.outcome.task"]),
+        GuardrailStage = tostring(a["agentobs.guardrail.stage"]),
+        GuardrailAction = tostring(a["agentobs.guardrail.action"]),
+        GuardrailRule = tostring(a["agentobs.guardrail.rule"])
+}
+
+.alter table AgentSpans policy update @'[{"IsEnabled": true, "Source": "OTELTraces", "Query": "ExpandAgentSpans()", "IsTransactional": false, "PropagateIngestionProperties": true}]'
+
+// ---- Application logs: everything EXCEPT the reasoning event ----------------------------------
+.create-merge table AgentLogs (Timestamp:datetime, TraceId:string, SpanId:string, Service:string, Severity:string, Body:string)
+
+.create-or-alter function with (folder = "reasoning/ingest", docstring = "OTELLogs -> AgentLogs (never the reasoning event)") ExpandAgentLogs() {
+    OTELLogs
+    | where Body != "gen_ai.client.inference.operation.details"
+    | project Timestamp, TraceId = TraceID, SpanId = SpanID, Service = tostring(ResourceAttributes["service.name"]), Severity = SeverityText, Body
+}
+
+.alter table AgentLogs policy update @'[{"IsEnabled": true, "Source": "OTELLogs", "Query": "ExpandAgentLogs()", "IsTransactional": false, "PropagateIngestionProperties": true}]'
+
+// ---- Reasoning content: restricted table ------------------------------------------------------
+// Only the reasoning parts of the opt-in event land here, one row per part, keyed by the chat span.
+.create-merge table GenAIContentRestricted (Timestamp:datetime, TraceId:string, SpanId:string, Service:string, Agent:string, Kind:string, Content:string)
+
+.create-or-alter function with (folder = "reasoning/ingest", docstring = "OTELLogs reasoning event -> GenAIContentRestricted") ExpandReasoningContent() {
+    OTELLogs
+    | where Body == "gen_ai.client.inference.operation.details"
+    | extend a = LogsAttributes
+    | mv-expand message = parse_json(tostring(a["gen_ai.output.messages"]))
+    | mv-expand part = message.parts
+    | where tostring(part.type) == "reasoning"
+    | project Timestamp, TraceId = TraceID, SpanId = SpanID,
+              Service = tostring(ResourceAttributes["service.name"]),
+              Agent = tostring(a["gen_ai.agent.name"]),
+              Kind = "reasoning",
+              Content = tostring(part.content)
+}
+
+.alter table GenAIContentRestricted policy update @'[{"IsEnabled": true, "Source": "OTELLogs", "Query": "ExpandReasoningContent()", "IsTransactional": false, "PropagateIngestionProperties": true}]'
+
+// Short retention for content.
+.alter-merge table GenAIContentRestricted policy retention softdelete = 30d recoverability = disabled
+
+// Who can read it: with restricted view access ON, only principals with the UnrestrictedViewer
+// role in the database can query the table, even Database Admins (in Fabric, workspace Admins,
+// Members and Contributors). UnrestrictedViewer is added on top of a database role. Grant it to
+// the group allowed to read reasoning and to the identity that builds the gold tables (03), then
+// enable the policy. Replace the placeholders first.
+// .add database ['<database>'] unrestrictedviewers ('aadgroup=<reasoning-readers-group-object-id>') 'Reasoning readers'
+// .add database ['<database>'] unrestrictedviewers ('aadapp=<gold-job-identity-client-id>;<tenant-id>') 'Gold refresh job'
+// .alter table GenAIContentRestricted policy restricted_view_access true
+
+// ---- List prices (USD per million tokens) to price reasoning ----------------------------------
+.create-merge table ModelPrices (Model:string, InputPerM:real, CachedPerM:real, OutputPerM:real, ValidFrom:datetime)
+
+.set-or-replace ModelPrices <|
+    datatable (Model:string, InputPerM:real, CachedPerM:real, OutputPerM:real, ValidFrom:datetime) [
+        "o4-mini", 1.1, 0.275, 4.4, datetime(2025-01-01),
+        "gpt-4.1", 2.0, 0.5, 8.0, datetime(2025-01-01),
+        "gpt-4.1-mini", 0.4, 0.1, 1.6, datetime(2025-01-01),
+        "claude-sonnet-4", 3.0, 0.3, 15.0, datetime(2025-01-01),
+        "anthropic.claude-sonnet-4", 3.0, 0.3, 15.0, datetime(2025-01-01),
+        "gemini-2.5-pro", 1.25, 0.31, 10.0, datetime(2025-01-01)
+    ]

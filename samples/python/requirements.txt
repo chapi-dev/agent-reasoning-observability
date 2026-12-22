@@ -1,0 +1,4 @@
+opentelemetry-api>=1.46
+opentelemetry-sdk>=1.46
+opentelemetry-exporter-otlp-proto-http>=1.46
+pytest>=8

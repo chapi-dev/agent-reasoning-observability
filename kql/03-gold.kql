@@ -1,0 +1,133 @@
+// =============================================================================================
+// 03 · Gold: reasoning insights as flat tables for the Fabric app, the Data Agent and Power BI
+// Functions hold the logic; a scheduled job (every 10 min) appends a snapshot of each one to a
+// Gold_* table stamped with RefreshedAt. Readers take the latest snapshot:
+//   Gold_X | where RefreshedAt == toscalar(Gold_X | summarize max(RefreshedAt))
+// =============================================================================================
+
+// Reasoning tokens and cost per agent and model.
+.create-or-alter function with (folder = "reasoning/gold", docstring = "Reasoning tokens and cost per agent and model") ReasoningByAgent(start:datetime, finish:datetime) {
+    let Prices = ModelPrices | summarize arg_max(ValidFrom, *) by Model | project PriceKey = Model, InputPerM, OutputPerM;
+    let Outcome = AgentSpans
+        | where StartTime between (start .. finish) and isempty(ParentId) and Kind == "server"
+        | project TraceId, Resolved = TaskOutcome == "completed";
+    AgentSpans
+    | where StartTime between (start .. finish) and Operation == "chat" and isnotempty(Model)
+    | extend Reasoning = coalesce(ReasoningTokens, 0), PriceKey = replace_regex(Model, @"-\d{4}-\d{2}-\d{2}$", "")
+    | lookup kind=leftouter Prices on PriceKey
+    | lookup kind=leftouter Outcome on TraceId
+    | extend CallCost = (todouble(coalesce(InputTokens, 0)) * coalesce(InputPerM, 0.0) + todouble(coalesce(OutputTokens, 0)) * coalesce(OutputPerM, 0.0)) / 1e6
+    // Reasoning tokens are output tokens: price them at the output price.
+    | extend ReasoningCost = todouble(Reasoning) * coalesce(OutputPerM, 0.0) / 1e6
+    | summarize Turns = dcount(TraceId), Calls = count(), ReasoningCalls = countif(Reasoning > 0),
+                InputTokens = sum(InputTokens), OutputTokens = sum(OutputTokens), ReasoningTokens = sum(Reasoning),
+                P95ReasoningTokens = percentile(iff(Reasoning > 0, Reasoning, long(null)), 95),
+                CostUsd = sum(CallCost), ReasoningCostUsd = sum(ReasoningCost),
+                WastedReasoningCostUsd = sumif(ReasoningCost, Resolved == false)
+        by Agent, Model, Provider
+    | project Agent, Model, Provider, Turns, Calls, ReasoningCalls, InputTokens, OutputTokens, ReasoningTokens,
+              AvgReasoningTokens = iff(ReasoningCalls > 0, round(1.0 * ReasoningTokens / ReasoningCalls, 0), 0.0),
+              P95ReasoningTokens = coalesce(tolong(P95ReasoningTokens), long(0)),
+              ReasoningSharePct = round(100.0 * ReasoningTokens / max_of(OutputTokens, 1), 1),
+              CostUsd = round(CostUsd, 4), ReasoningCostUsd = round(ReasoningCostUsd, 4),
+              ReasoningCostSharePct = round(100.0 * ReasoningCostUsd / max_of(CostUsd, 0.000001), 1),
+              WastedReasoningCostUsd = round(WastedReasoningCostUsd, 4)
+}
+
+// The most recent agent runs that used a reasoning model.
+.create-or-alter function with (folder = "reasoning/gold", docstring = "Recent runs that used a reasoning model") ReasoningRuns(start:datetime, finish:datetime, runs:int) {
+    let Prices = ModelPrices | summarize arg_max(ValidFrom, *) by Model | project PriceKey = Model, InputPerM, OutputPerM;
+    let S = AgentSpans | where StartTime between (start .. finish);
+    let Chat = S
+        | where Operation == "chat" and isnotempty(Model)
+        | extend Reasoning = coalesce(ReasoningTokens, 0), PriceKey = replace_regex(Model, @"-\d{4}-\d{2}-\d{2}$", "")
+        | lookup kind=leftouter Prices on PriceKey
+        | summarize ModelCalls = count(), ReasoningSteps = countif(Reasoning > 0), ReasoningTokens = sum(Reasoning),
+                    ReasoningCostUsd = sum(todouble(Reasoning) * coalesce(OutputPerM, 0.0) / 1e6),
+                    CostUsd = sum((todouble(coalesce(InputTokens, 0)) * coalesce(InputPerM, 0.0) + todouble(coalesce(OutputTokens, 0)) * coalesce(OutputPerM, 0.0)) / 1e6),
+                    Models = strcat_array(make_set(Model, 4), ", ")
+          by TraceId
+        | where ReasoningTokens > 0;
+    let Tools = S | where Operation == "execute_tool" and Kind == "internal" | summarize ToolCalls = count(), Tools = strcat_array(make_set(Tool, 6), ", ") by TraceId;
+    let Agents = S | where isnotempty(Agent) | summarize arg_min(StartTime, Agent) by TraceId | project TraceId, Agent;
+    let Content = GenAIContentRestricted | where Timestamp between (start .. finish) and Kind == "reasoning" | summarize ContentParts = count() by TraceId;
+    S
+    | where isempty(ParentId) and Kind == "server"
+    | project TraceId, StartTime, DurationMs, Service, UseCase, Channel, TaskOutcome
+    | lookup kind=inner Chat on TraceId
+    | lookup kind=leftouter Tools on TraceId
+    | lookup kind=leftouter Agents on TraceId
+    | lookup kind=leftouter Content on TraceId
+    | top runs by StartTime desc
+    | project TraceId, Start = StartTime, Agent, Service, UseCase, Channel, TaskOutcome, Resolved = TaskOutcome == "completed",
+              DurationMs = round(DurationMs, 0), ModelCalls, ToolCalls = coalesce(ToolCalls, 0), Models, Tools = coalesce(Tools, ""),
+              ReasoningSteps, ReasoningTokens, ReasoningCostUsd = round(ReasoningCostUsd, 5), CostUsd = round(CostUsd, 5),
+              HasContent = coalesce(ContentParts, 0) > 0
+}
+
+// Every step of those runs, laid out like an API Management policy: inbound, backend, outbound, on-error.
+.create-or-alter function with (folder = "reasoning/gold", docstring = "Steps of recent reasoning runs as an APIM-style policy") ReasoningSteps(start:datetime, finish:datetime, runs:int) {
+    let Prices = ModelPrices | summarize arg_max(ValidFrom, *) by Model | project PriceKey = Model, InputPerM, OutputPerM;
+    let S = AgentSpans | where StartTime between (start .. finish) | extend Reasoning = coalesce(ReasoningTokens, 0);
+    let Ids = S | summarize R = sum(Reasoning), T0 = min(StartTime) by TraceId | where R > 0 | top runs by T0 desc | project TraceId, T0;
+    let Roots = S | where isempty(ParentId) and Kind == "server" | summarize RootSpanId = take_any(SpanId) by TraceId;
+    let Content = GenAIContentRestricted | where Timestamp between (start .. finish) and Kind == "reasoning"
+        | summarize Content = strcat_array(make_list(Content), "\n") by TraceId, SpanId;
+    let ToolServer = S | where Operation == "execute_tool" and Kind in ("client", "server")
+        | summarize ToolMcp = coalesce(take_anyif(McpServer, isnotempty(McpServer)), take_anyif(Service, Kind == "server")) by TraceId, Tool;
+    let Sp = S
+        | join kind=inner Ids on TraceId
+        // One block per decision: drop transport spans (MCP tools/call, A2A HTTP, guardrail service calls).
+        | where not(Operation == "execute_tool" and (Kind != "internal" or Name startswith "tools/call")) and not(Name startswith "POST /a2a") and not(Kind == "client" and Name startswith "guardrail.")
+        | extend PriceKey = replace_regex(Model, @"-\d{4}-\d{2}-\d{2}$", "")
+        | lookup kind=leftouter Prices on PriceKey
+        | lookup kind=leftouter Content on TraceId, SpanId
+        | lookup kind=leftouter ToolServer on TraceId, Tool
+        | lookup kind=leftouter Roots on TraceId
+        | extend IsRoot = isempty(ParentId) and Kind == "server"
+        | extend StartMs = datetime_diff('millisecond', StartTime, T0), EndMs = datetime_diff('millisecond', EndTime, T0)
+        | extend CostUsd = iff(Operation == "chat", (todouble(coalesce(InputTokens, 0)) * coalesce(InputPerM, 0.0) + todouble(coalesce(OutputTokens, 0)) * coalesce(OutputPerM, 0.0)) / 1e6, 0.0)
+        | extend ReasoningCostUsd = todouble(Reasoning) * coalesce(OutputPerM, 0.0) / 1e6;
+    let Steps = Sp
+        | extend Stage = case(IsRoot, "inbound", GuardrailStage == "input", "inbound", GuardrailStage == "output", "outbound",
+                              Operation == "invoke_agent" and Kind == "internal" and ParentId == RootSpanId, "inbound", "backend")
+        | extend StepType = case(IsRoot, "request", isnotempty(GuardrailStage), "guardrail", Operation == "invoke_agent" and Kind == "client", "delegate",
+                                 Operation == "invoke_agent", "agent", Operation == "chat" and Reasoning > 0, "reasoning", Operation == "chat", "model",
+                                 Operation == "execute_tool", "tool", Kind == "client", "data", "span")
+        | extend StepName = case(StepType == "request", Name, StepType == "guardrail", strcat("guardrail.", GuardrailStage), StepType == "tool", Tool,
+                                 StepType in ("model", "reasoning"), Model, StepType == "data", Name, Agent)
+        | extend Detail = case(StepType == "request", strcat(Channel, " / ", UseCase), StepType == "guardrail", strcat(GuardrailAction, " / ", GuardrailRule),
+                               StepType == "tool", strcat("MCP ", coalesce(ToolMcp, McpServer)), StepType in ("model", "reasoning"), strcat(Provider, " / ", Agent, iff(isnotempty(ReasoningLevel), strcat(" / effort ", ReasoningLevel), "")),
+                               StepType == "delegate", "A2A delegation", StepType == "agent", strcat("invoke_agent / ", Service), StepType == "data", strcat("data call / ", Service), Name)
+        | project TraceId, StartMs, Stage, StepType, StepName, Detail, Agent, Model, Tool, McpServer = coalesce(ToolMcp, McpServer), DurationMs = round(DurationMs, 0),
+                  InputTokens = coalesce(InputTokens, 0), OutputTokens = coalesce(OutputTokens, 0), ReasoningTokens = Reasoning,
+                  CostUsd = round(CostUsd, 6), ReasoningCostUsd = round(ReasoningCostUsd, 6), Ok, ErrorType, Content = coalesce(Content, "");
+    let Responses = Sp
+        | where IsRoot
+        | project TraceId, StartMs = EndMs, Stage = "outbound", StepType = "response", StepName = strcat("response / ", coalesce(TaskOutcome, "")), Detail = iff(Ok, "HTTP 200", "HTTP 5xx"),
+                  Agent, Model = "", Tool = "", McpServer = "", DurationMs = 0.0, InputTokens = long(0), OutputTokens = long(0), ReasoningTokens = long(0),
+                  CostUsd = 0.0, ReasoningCostUsd = 0.0, Ok, ErrorType, Content = "";
+    let Errors = Sp
+        | where not(Ok)
+        | project TraceId, StartMs = EndMs, Stage = "on-error", StepType = "error", StepName = Name, Detail = coalesce(ErrorType, "error"),
+                  Agent, Model, Tool, McpServer, DurationMs = 0.0, InputTokens = long(0), OutputTokens = long(0), ReasoningTokens = long(0),
+                  CostUsd = 0.0, ReasoningCostUsd = 0.0, Ok, ErrorType, Content = "";
+    union Steps, Responses, Errors
+    | order by TraceId asc, StartMs asc
+    | extend Seq = row_number(1, prev(TraceId) != TraceId)
+    | project TraceId, Seq, Stage, StepType, StepName, Detail, Agent, Model, Tool, McpServer, StartMs, DurationMs,
+              InputTokens, OutputTokens, ReasoningTokens, CostUsd, ReasoningCostUsd, Ok, ErrorType, Content
+}
+
+// ---- Snapshots (run these three commands every 10 minutes from a job) --------------------------
+// Gold_ReasoningSteps carries the reasoning summaries: in production write it to a restricted
+// Lakehouse (OneLake security) or drop the Content column before publishing it.
+.set-or-append Gold_Reasoning with (folder = "gold") <| ReasoningByAgent(ago(24h), now()) | extend RefreshedAt = now()
+
+.set-or-append Gold_ReasoningTraces with (folder = "gold") <| ReasoningRuns(ago(6h), now(), 60) | extend RefreshedAt = now()
+
+.set-or-append Gold_ReasoningSteps with (folder = "gold") <| ReasoningSteps(ago(6h), now(), 60) | extend RefreshedAt = now()
+
+.alter-merge table Gold_Reasoning policy retention softdelete = 2d recoverability = disabled
+.alter-merge table Gold_ReasoningTraces policy retention softdelete = 2d recoverability = disabled
+.alter-merge table Gold_ReasoningSteps policy retention softdelete = 2d recoverability = disabled

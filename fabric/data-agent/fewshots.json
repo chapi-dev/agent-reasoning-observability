@@ -1,0 +1,20 @@
+{
+  "fewShots": [
+    {
+      "question": "How much do reasoning tokens cost us and which agents spend the most on reasoning?",
+      "query": "Gold_Reasoning | where RefreshedAt == toscalar(Gold_Reasoning | summarize max(RefreshedAt)) | where ReasoningTokens > 0 | project Agent, Model, ReasoningCalls, ReasoningTokens, ReasoningSharePct, ReasoningCostUsd, ReasoningCostSharePct, WastedReasoningCostUsd | order by ReasoningCostUsd desc"
+    },
+    {
+      "question": "Why did the agent decide to call those tools in its latest reasoning run?",
+      "query": "let t = toscalar(Gold_ReasoningTraces | where RefreshedAt == toscalar(Gold_ReasoningTraces | summarize max(RefreshedAt)) | top 1 by Start desc | project TraceId); Gold_ReasoningSteps | where RefreshedAt == toscalar(Gold_ReasoningSteps | summarize max(RefreshedAt)) | where TraceId == t | project Seq, Stage, StepType, StepName, Detail, ReasoningTokens, ReasoningCostUsd, Content | order by Seq asc"
+    },
+    {
+      "question": "Which runs spent the most on reasoning in the last hours and did they resolve?",
+      "query": "Gold_ReasoningTraces | where RefreshedAt == toscalar(Gold_ReasoningTraces | summarize max(RefreshedAt)) | top 10 by ReasoningCostUsd desc | project Start, Agent, TaskOutcome, Models, Tools, ReasoningTokens, ReasoningCostUsd, CostUsd"
+    },
+    {
+      "question": "What share of model cost is reasoning, per model?",
+      "query": "Gold_Reasoning | where RefreshedAt == toscalar(Gold_Reasoning | summarize max(RefreshedAt)) | summarize ReasoningCostUsd = sum(ReasoningCostUsd), CostUsd = sum(CostUsd) by Model | extend ReasoningSharePct = round(100.0 * ReasoningCostUsd / CostUsd, 1) | where ReasoningCostUsd > 0 | order by ReasoningCostUsd desc"
+    }
+  ]
+}

@@ -1,0 +1,22 @@
+// =============================================================================================
+// 01 · Landing tables written by the OpenTelemetry Collector (azure_data_explorer exporter)
+// Run in the KQL database of your Fabric Eventhouse (KQL queryset or .execute database script).
+// =============================================================================================
+
+.create-merge table OTELTraces (TraceID:string, SpanID:string, ParentID:string, SpanName:string, SpanStatus:string, SpanKind:string, StartTime:datetime, EndTime:datetime, ResourceAttributes:dynamic, TraceAttributes:dynamic, Events:dynamic, Links:dynamic)
+
+.create-merge table OTELLogs (Timestamp:datetime, ObservedTimestamp:datetime, TraceID:string, SpanID:string, SeverityText:string, SeverityNumber:int, Body:string, ResourceAttributes:dynamic, LogsAttributes:dynamic)
+
+.create-merge table OTELMetrics (Timestamp:datetime, MetricName:string, MetricType:string, MetricUnit:string, MetricDescription:string, MetricValue:real, Host:string, ResourceAttributes:dynamic, MetricAttributes:dynamic, Exemplars:dynamic)
+
+// Raw data is short-lived: update policies (02) expand it into typed tables.
+// OTELLogs holds the reasoning event in clear for this window: keep it short.
+.alter-merge table OTELTraces policy retention softdelete = 14d recoverability = disabled
+.alter-merge table OTELLogs policy retention softdelete = 7d recoverability = disabled
+.alter-merge table OTELMetrics policy retention softdelete = 30d recoverability = disabled
+
+// Streaming ingestion: seconds of latency, and required behind a Fabric workspace private link
+// (collector: ingestion_type "managed").
+.alter table OTELTraces policy streamingingestion enable
+.alter table OTELLogs policy streamingingestion enable
+.alter table OTELMetrics policy streamingingestion enable
